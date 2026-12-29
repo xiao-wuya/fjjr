@@ -1,0 +1,160 @@
+name: Build Bettbox Android APK (Low-Disk + Auto-Zip + com.nnnn.hhhh)
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "Target Android ABI"
+        required: false
+        default: "arm64"
+        type: choice
+        options:
+          - arm64
+          - arm
+          - amd64
+          - universal
+      standard:
+        description: "Build standard edition (--standard)"
+        required: false
+        default: false
+        type: boolean
+      package_id:
+        description: "Android applicationId (keeps Kotlin namespace intact)"
+        required: false
+        default: "com.nnnn.hhhh"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Free disk space on runner (prevents No space left on device)
+        shell: bash
+        run: |
+          echo "=== Disk before cleanup ==="
+          df -h /
+          sudo rm -rf /usr/share/dotnet \
+                      /usr/local/.ghcup \
+                      /opt/ghc \
+                      /usr/local/share/boost \
+                      /opt/hostedtoolcache/CodeQL \
+                      /usr/share/swift \
+                      /usr/local/lib/android/sdk/system-images || true
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          sudo apt-get clean >/dev/null 2>&1 || true
+          echo "=== Disk after cleanup ==="
+          df -h /
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Auto-detect / unpack Bettbox source & patch zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$(find . -maxdepth 4 -path '*/android/app/build.gradle.kts' | head -n 1 || true)" ]; then
+            if [ -f "Bettbox-main.zip" ]; then
+              echo "Extracting Bettbox-main.zip..."
+              unzip -q -o "Bettbox-main.zip" -d .
+              rm -f "Bettbox-main.zip"
+            else
+              SRC_ZIP="$(find . -maxdepth 1 -name '*.zip' ! -name 'bettbox-xhttp-enhanced.zip' | head -n 1 || true)"
+              if [ -n "$SRC_ZIP" ]; then
+                echo "Extracting source archive: $SRC_ZIP"
+                unzip -q -o "$SRC_ZIP" -d .
+                rm -f "$SRC_ZIP"
+              fi
+            fi
+          fi
+
+          GRADLE_PATH="$(find . -maxdepth 4 -path '*/android/app/build.gradle.kts' | head -n 1 || true)"
+          if [ -z "$GRADLE_PATH" ]; then
+            echo "ERROR: Could not find android/app/build.gradle.kts (depth <= 4)."
+            find . -maxdepth 2 -not -path '*/.git*'
+            exit 1
+          fi
+          WORK_DIR="$(dirname "$(dirname "$(dirname "$GRADLE_PATH")")")"
+          WORK_DIR="$(cd "$WORK_DIR" && pwd)"
+          echo "Detected WORK_DIR=$WORK_DIR"
+          echo "WORK_DIR=$WORK_DIR" >> "$GITHUB_ENV"
+
+          if [ -f "$GITHUB_WORKSPACE/bettbox-xhttp-enhanced.zip" ]; then
+            echo "Applying bettbox-xhttp-enhanced.zip -> $WORK_DIR"
+            unzip -o "$GITHUB_WORKSPACE/bettbox-xhttp-enhanced.zip" -d "$WORK_DIR"
+            ls -lh "$WORK_DIR/core/Clash.Meta/transport/xhttp/adaptive_stripe.go" \
+                   "$WORK_DIR/core/Clash.Meta/transport/xhttp/reuse.go" \
+                   "$WORK_DIR/core/Clash.Meta/transport/xhttp/client.go"
+          fi
+
+      - name: Rename Android applicationId only (preserve Kotlin namespace)
+        shell: bash
+        run: |
+          set -euo pipefail
+          GRADLE_FILE="$WORK_DIR/android/app/build.gradle.kts"
+          PKG="${{ inputs.package_id }}"
+          sed -i -E "s/applicationId\s*=\s*\"[^\"]+\"/applicationId = \"${PKG}\"/" "$GRADLE_FILE"
+          grep -nE "namespace|applicationId" "$GRADLE_FILE"
+
+      - name: Setup Rust (only target ABI to save disk)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ inputs.arch == 'arm64' && 'aarch64-linux-android' || (inputs.arch == 'arm' && 'armv7-linux-androideabi' || (inputs.arch == 'amd64' && 'x86_64-linux-android' || 'aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android')) }}
+
+      - name: Setup Java 21 (Android)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Android NDK 28.2.13676358
+        shell: bash
+        run: |
+          NDK_VERSION="28.2.13676358"
+          yes | "${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}" >/dev/null 2>&1 || true
+          echo "ANDROID_NDK=${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Setup MetaCubeX Golang 1.26
+        uses: actions/setup-go@v5
+        with:
+          go-download-base-url: "https://github.com/MetaCubeX/go/releases/download/build"
+          go-version: "1.26"
+          cache: false
+
+      - name: Setup Flutter (from .fvmrc -> 3.47.9)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          cache: false
+          flutter-version-file: "${{ env.WORK_DIR }}/.fvmrc"
+
+      - name: Build Bettbox APK
+        shell: bash
+        working-directory: ${{ env.WORK_DIR }}
+        env:
+          SENTRY_BACKEND: none
+          GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.vfs.watch=false
+        run: |
+          set -euo pipefail
+          flutter pub get
+          dart run build_runner build
+          dart setup.dart android --arch "${{ inputs.arch }}" ${{ inputs.standard && '--standard' || '' }}
+          echo "=== Disk after build ==="
+          df -h /
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bettbox-${{ inputs.package_id }}-${{ inputs.arch }}
+          path: |
+            ${{ env.WORK_DIR }}/dist/**/*.apk
+            ${{ env.WORK_DIR }}/dist/*.apk
+            ${{ env.WORK_DIR }}/build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
+          retention-days: 14
